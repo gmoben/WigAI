@@ -99,6 +99,19 @@ public class BitwigApiFacadeTest {
 
         // Setup TrackBank mocks (new for clip launching) - use smaller sizes for testing
         when(mockHost.createTrackBank(128, 0, 128)).thenReturn(mockTrackBank);
+
+        // Project snapshot mocks: project root group + flat track bank.
+        // A flat-bank size of 0 keeps the constructor's per-track interest loop a no-op here.
+        Project mockProject = mock(Project.class);
+        Track mockRootGroup = mock(Track.class);
+        lenient().when(mockHost.getProject()).thenReturn(mockProject);
+        lenient().when(mockProject.getRootTrackGroup()).thenReturn(mockRootGroup);
+        lenient().when(mockRootGroup.name()).thenReturn(mock(SettableStringValue.class));
+        lenient().when(mockRootGroup.channelId()).thenReturn(mock(StringValue.class));
+        TrackBank mockFlatTrackBank = mock(TrackBank.class);
+        lenient().when(mockHost.createTrackBank(anyInt(), anyInt(), anyInt(), anyBoolean())).thenReturn(mockFlatTrackBank);
+        lenient().when(mockFlatTrackBank.itemCount()).thenReturn(mock(IntegerValue.class));
+        lenient().when(mockFlatTrackBank.getSizeOfBank()).thenReturn(0);
         when(mockTrackBank.getSizeOfBank()).thenReturn(8); // Reduced from 128 to 8 for testing
         when(mockTrackBank.getItemAt(anyInt())).thenReturn(mockTrack);
         when(mockTrack.clipLauncherSlotBank()).thenReturn(mockClipLauncherSlotBank);

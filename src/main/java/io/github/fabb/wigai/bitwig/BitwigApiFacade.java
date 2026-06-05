@@ -53,6 +53,13 @@ public class BitwigApiFacade {
     private final RemoteControlsPage projectParameterBank;
     private final List<DeviceBank> trackDeviceBanks;
 
+    // Whole-project snapshot support: a flat track bank keyed by stable channel UUIDs
+    // (API >= 20), plus per-slot parent tracks for hierarchy linkage.
+    private final Project project;
+    private final Track rootTrackGroup;
+    private final TrackBank flatTrackBank;
+    private final List<Track> flatParentTracks;
+
     /**
      * Creates a new BitwigApiFacade instance.
      *
@@ -201,6 +208,42 @@ public class BitwigApiFacade {
                 slot.color().markInterested();
                 slot.name().markInterested();
             }
+        }
+
+        // --- Project snapshot: flat track bank keyed by stable channel UUIDs ---
+        // A flat track list includes every track in the document (nested/grouped tracks,
+        // effect tracks and the master track). channelId() (API >= 20) gives a stable id
+        // per track; a per-slot parent track gives the parent's id for hierarchy linkage.
+        this.project = host.getProject();
+        this.rootTrackGroup = project.getRootTrackGroup();
+        rootTrackGroup.name().markInterested();
+        rootTrackGroup.channelId().markInterested();
+
+        this.flatTrackBank = host.createTrackBank(Constants.MAX_TRACKS, 0, 0, true);
+        flatTrackBank.itemCount().markInterested();
+        this.flatParentTracks = new ArrayList<>();
+        for (int i = 0; i < flatTrackBank.getSizeOfBank(); i++) {
+            Track ft = flatTrackBank.getItemAt(i);
+            ft.exists().markInterested();
+            ft.channelId().markInterested();
+            ft.name().markInterested();
+            ft.trackType().markInterested();
+            ft.isGroup().markInterested();
+            ft.isActivated().markInterested();
+            ft.position().markInterested();
+            ft.color().markInterested();
+            ft.mute().markInterested();
+            ft.solo().markInterested();
+            ft.arm().markInterested();
+            ft.volume().value().markInterested();
+            ft.volume().displayedValue().markInterested();
+            ft.pan().value().markInterested();
+            ft.pan().displayedValue().markInterested();
+
+            Track parent = ft.createParentTrack(0, 0);
+            parent.exists().markInterested();
+            parent.channelId().markInterested();
+            flatParentTracks.add(parent);
         }
     }
 
@@ -992,6 +1035,99 @@ public class BitwigApiFacade {
         }
 
         return tracksInfo;
+    }
+
+    /**
+     * Build a whole-project snapshot of the track tree using stable channel UUIDs.
+     *
+     * Use a flat track bank so every track in the document is included (nested/grouped
+     * tracks, effect tracks and the master track). Each track reports its stable {@code id}
+     * ({@link Channel#channelId()}) and its {@code parent_id}, letting a client reconstruct
+     * the full hierarchy. {@code root_group_id} identifies the project root.
+     *
+     * @return a map with project info and a flat list of tracks (each carrying stable ids)
+     */
+    public Map<String, Object> getProjectSnapshot() {
+        logger.info("BitwigApiFacade: Building project snapshot");
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+
+        snapshot.put("project_name", getProjectName());
+
+        String rootId = null;
+        try {
+            rootId = emptyToNull(rootTrackGroup.channelId().get());
+        } catch (Exception e) {
+            logger.warn("BitwigApiFacade: Unable to read root group id: " + e.getMessage());
+        }
+        snapshot.put("root_group_id", rootId);
+
+        int totalTracks = 0;
+        try {
+            totalTracks = flatTrackBank.itemCount().get();
+        } catch (Exception ignored) {
+            // itemCount may be unavailable in rare cases; fall back to counted tracks below
+        }
+        snapshot.put("track_count", totalTracks);
+        snapshot.put("bank_capacity", flatTrackBank.getSizeOfBank());
+
+        List<Map<String, Object>> tracks = new ArrayList<>();
+        for (int i = 0; i < flatTrackBank.getSizeOfBank(); i++) {
+            Track track = flatTrackBank.getItemAt(i);
+            if (!track.exists().get()) {
+                continue;
+            }
+
+            Map<String, Object> t = new LinkedHashMap<>();
+            String id = emptyToNull(track.channelId().get());
+            t.put("id", id);
+
+            // Parent id; for top-level tracks this is the root group id.
+            String parentId = null;
+            try {
+                Track parent = flatParentTracks.get(i);
+                if (parent.exists().get()) {
+                    parentId = emptyToNull(parent.channelId().get());
+                }
+            } catch (Exception ignored) {
+                // parent linkage is best-effort
+            }
+            // The master/root track reports the root group's id as its own channelId; drop the
+            // self-referencing parent so clients can rebuild the tree without cycles.
+            if (parentId != null && parentId.equals(id)) {
+                parentId = null;
+            }
+            t.put("parent_id", parentId);
+            t.put("is_top_level", parentId == null || parentId.equals(rootId));
+
+            t.put("bank_index", i);
+            t.put("position", track.position().get());
+            t.put("name", track.name().get());
+            t.put("type", track.trackType().get().toLowerCase());
+            t.put("is_group", track.isGroup().get());
+            t.put("activated", track.isActivated().get());
+            t.put("color", formatTrackColor(track.color().get()));
+            t.put("muted", track.mute().get());
+            t.put("soloed", track.solo().get());
+            t.put("armed", track.arm().get());
+            t.put("volume", track.volume().value().get());
+            t.put("volume_str", safeDisplay(track.volume().displayedValue().get()));
+            t.put("pan", track.pan().value().get());
+            t.put("pan_str", safeDisplay(track.pan().displayedValue().get()));
+
+            tracks.add(t);
+        }
+        snapshot.put("tracks", tracks);
+
+        logger.info("BitwigApiFacade: Project snapshot built with " + tracks.size()
+            + " tracks (total reported: " + totalTracks + ")");
+        return snapshot;
+    }
+
+    /**
+     * Return null for null/blank strings, otherwise the original string.
+     */
+    private static String emptyToNull(String s) {
+        return (s == null || s.trim().isEmpty()) ? null : s;
     }
 
     /**
