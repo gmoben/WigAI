@@ -1,5 +1,6 @@
 import org.gradle.api.tasks.bundling.Jar
 import org.gradle.api.tasks.bundling.Zip
+import org.gradle.api.tasks.Copy
 import org.gradle.api.plugins.jvm.JvmTestSuite
 
 plugins {
@@ -22,7 +23,7 @@ repositories {
 
 dependencies {
     // Bitwig Extension API
-    implementation("com.bitwig:extension-api:19")
+    implementation("com.bitwig:extension-api:25")
 
     // MCP Java SDK
     // you can look up the documentation with tool context7
@@ -93,4 +94,27 @@ tasks.register<Jar>("bwextension") {
 // Make the build task also create the .bwextension file
 tasks.named("build") {
     dependsOn("bwextension")
+}
+
+// Convenience: install the built .bwextension into the local Bitwig Studio Extensions directory.
+// Override the target with -PbitwigExtensionsDir=/path/to/Extensions if needed.
+// Default is the Linux location (~/Bitwig Studio/Extensions); on macOS/Windows use
+// ~/Documents/Bitwig Studio/Extensions.
+tasks.register<Copy>("installExtension") {
+    group = "build"
+    description = "Copies WigAI.bwextension into the local Bitwig Studio Extensions directory."
+
+    dependsOn("bwextension")
+
+    val defaultDir = "${System.getProperty("user.home")}/Bitwig Studio/Extensions"
+    val targetDir = (project.findProperty("bitwigExtensionsDir") as String?) ?: defaultDir
+
+    from(layout.buildDirectory.dir("extensions")) {
+        include("WigAI.bwextension")
+    }
+    into(targetDir)
+
+    doLast {
+        logger.lifecycle("Installed WigAI.bwextension to $targetDir")
+    }
 }
