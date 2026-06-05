@@ -164,6 +164,15 @@ public class BitwigApiFacadeTest {
         lenient().when(mockDevice.name()).thenReturn(mock(com.bitwig.extension.controller.api.SettableStringValue.class));
         lenient().when(mockDevice.isEnabled()).thenReturn(mock(com.bitwig.extension.controller.api.SettableBooleanValue.class));
         lenient().when(mockDevice.deviceType()).thenReturn(mock(com.bitwig.extension.controller.api.EnumValue.class));
+        lenient().when(mockDevice.isPlugin()).thenReturn(mock(com.bitwig.extension.controller.api.BooleanValue.class));
+        lenient().when(mockDevice.presetName()).thenReturn(mock(com.bitwig.extension.controller.api.StringValue.class));
+        lenient().when(mockDevice.presetCategory()).thenReturn(mock(com.bitwig.extension.controller.api.StringValue.class));
+        lenient().when(mockDevice.presetCreator()).thenReturn(mock(com.bitwig.extension.controller.api.StringValue.class));
+        lenient().when(mockDevice.isNested()).thenReturn(mock(com.bitwig.extension.controller.api.BooleanValue.class));
+        lenient().when(mockDevice.hasLayers()).thenReturn(mock(com.bitwig.extension.controller.api.BooleanValue.class));
+        lenient().when(mockDevice.hasDrumPads()).thenReturn(mock(com.bitwig.extension.controller.api.BooleanValue.class));
+        lenient().when(mockDevice.hasSlots()).thenReturn(mock(com.bitwig.extension.controller.api.BooleanValue.class));
+        lenient().when(mockDevice.slotNames()).thenReturn(mock(com.bitwig.extension.controller.api.StringArrayValue.class));
 
         lenient().when(mockClipLauncherSlot.hasContent()).thenReturn(mock(com.bitwig.extension.controller.api.BooleanValue.class));
         lenient().when(mockClipLauncherSlot.isPlaying()).thenReturn(mock(com.bitwig.extension.controller.api.BooleanValue.class));

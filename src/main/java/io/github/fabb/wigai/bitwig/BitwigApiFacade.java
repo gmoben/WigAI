@@ -166,6 +166,15 @@ public class BitwigApiFacade {
                 device.name().markInterested();
                 device.isEnabled().markInterested();
                 device.deviceType().markInterested();
+                device.isPlugin().markInterested();
+                device.presetName().markInterested();
+                device.presetCategory().markInterested();
+                device.presetCreator().markInterested();
+                device.isNested().markInterested();
+                device.hasLayers().markInterested();
+                device.hasDrumPads().markInterested();
+                device.hasSlots().markInterested();
+                device.slotNames().markInterested();
             }
 
             // Mark interest in commonly used channel controls
@@ -1131,6 +1140,26 @@ public class BitwigApiFacade {
     }
 
     /**
+     * Read the non-empty FX slot chain names of a device, or an empty list if none.
+     */
+    private List<String> readSlotNames(Device device) {
+        List<String> names = new ArrayList<>();
+        try {
+            String[] slots = device.slotNames().get();
+            if (slots != null) {
+                for (String s : slots) {
+                    if (s != null && !s.trim().isEmpty()) {
+                        names.add(s);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // slot names are best-effort
+        }
+        return names;
+    }
+
+    /**
      * Gets device information for a specific track by index.
      *
      * @param trackIndex The index of the track to get devices from
@@ -1588,6 +1617,19 @@ public class BitwigApiFacade {
                 // Get device bypassed status (bypassed = !enabled)
                 boolean isEnabled = device.isEnabled().get();
                 deviceInfo.put("bypassed", !isEnabled);
+
+                // Plugin/preset metadata
+                deviceInfo.put("is_plugin", device.isPlugin().get());
+                deviceInfo.put("preset_name", emptyToNull(device.presetName().get()));
+                deviceInfo.put("preset_category", emptyToNull(device.presetCategory().get()));
+                deviceInfo.put("preset_creator", emptyToNull(device.presetCreator().get()));
+
+                // Nested-structure flags (whether this device contains child chains)
+                deviceInfo.put("is_nested", device.isNested().get());
+                deviceInfo.put("has_layers", device.hasLayers().get());
+                deviceInfo.put("has_drum_pads", device.hasDrumPads().get());
+                deviceInfo.put("has_slots", device.hasSlots().get());
+                deviceInfo.put("slot_names", readSlotNames(device));
 
                 // Determine if this device is selected
                 boolean isDeviceSelected = false;
