@@ -14,6 +14,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Facade for Bitwig API interactions.
@@ -38,6 +40,13 @@ public class BitwigApiFacade {
         public static final int DEVICE_PARAMETER_COUNT = 8;
         public static final int PROJECT_PARAMETER_COUNT = 8;
 
+        // Device tree inspector bounds (nested layers / drum pads read on demand).
+        public static final int MAX_INSPECTOR_LAYERS = 8;
+        public static final int MAX_INSPECTOR_PADS = 16;
+        public static final int MAX_INSPECTOR_NESTED_DEVICES = 16;
+        // Time to let Bitwig deliver values after moving the inspector cursor.
+        public static final long INSPECTOR_SETTLE_MS = 300;
+
         private Constants() {} // Prevent instantiation
     }
 
@@ -59,6 +68,16 @@ public class BitwigApiFacade {
     private final Track rootTrackGroup;
     private final TrackBank flatTrackBank;
     private final List<Track> flatParentTracks;
+
+    // Device tree inspector: a non-following cursor used to read nested device contents
+    // (layers / drum pads) for any device on demand, without disturbing the user's selection.
+    // Set up defensively; left null if the host rejects any of the setup calls.
+    private CursorTrack inspectorTrack;
+    private CursorDevice inspectorDevice;
+    private DeviceLayerBank inspectorLayerBank;
+    private DrumPadBank inspectorDrumPadBank;
+    private List<DeviceBank> inspectorLayerDeviceBanks;
+    private List<DeviceBank> inspectorPadDeviceBanks;
 
     /**
      * Creates a new BitwigApiFacade instance.
@@ -253,6 +272,101 @@ public class BitwigApiFacade {
             parent.exists().markInterested();
             parent.channelId().markInterested();
             flatParentTracks.add(parent);
+        }
+
+        // --- Device tree inspector: a dedicated, non-following cursor (shouldFollowSelection
+        // = false) that can be pointed at any device on demand to read its nested layers and
+        // drum pads, without changing the user's current selection. Set up defensively so a
+        // host rejection here can't take down the rest of the extension. ---
+        try {
+            setupDeviceInspector(host);
+        } catch (Throwable t) {
+            writeInitError("device inspector setup", t);
+            inspectorTrack = null;
+            inspectorDevice = null;
+            inspectorLayerBank = null;
+            inspectorDrumPadBank = null;
+            inspectorLayerDeviceBanks = null;
+            inspectorPadDeviceBanks = null;
+        }
+    }
+
+    /**
+     * Create the non-following inspector cursor and its nested layer/drum-pad banks.
+     */
+    private void setupDeviceInspector(ControllerHost host) {
+        inspectorTrack = host.createCursorTrack("wigai-inspector", "WigAI Inspector", 0, 0, false);
+        inspectorDevice = inspectorTrack.createCursorDevice(
+            "wigai-inspector", "WigAI Inspector", 0, CursorDeviceFollowMode.FOLLOW_SELECTION);
+        inspectorDevice.exists().markInterested();
+        inspectorDevice.name().markInterested();
+        inspectorDevice.deviceType().markInterested();
+        inspectorDevice.hasLayers().markInterested();
+        inspectorDevice.hasDrumPads().markInterested();
+        inspectorDevice.hasSlots().markInterested();
+        inspectorDevice.slotNames().markInterested();
+
+        inspectorLayerBank = inspectorDevice.createLayerBank(Constants.MAX_INSPECTOR_LAYERS);
+        inspectorLayerDeviceBanks = new ArrayList<>();
+        for (int i = 0; i < inspectorLayerBank.getSizeOfBank(); i++) {
+            DeviceLayer layer = inspectorLayerBank.getItemAt(i);
+            layer.exists().markInterested();
+            layer.name().markInterested();
+            DeviceBank layerDevices = layer.createDeviceBank(Constants.MAX_INSPECTOR_NESTED_DEVICES);
+            markNestedDeviceBankInterested(layerDevices);
+            inspectorLayerDeviceBanks.add(layerDevices);
+        }
+
+        inspectorDrumPadBank = inspectorDevice.createDrumPadBank(Constants.MAX_INSPECTOR_PADS);
+        inspectorPadDeviceBanks = new ArrayList<>();
+        for (int i = 0; i < inspectorDrumPadBank.getSizeOfBank(); i++) {
+            DrumPad pad = inspectorDrumPadBank.getItemAt(i);
+            pad.exists().markInterested();
+            pad.name().markInterested();
+            DeviceBank padDevices = pad.createDeviceBank(Constants.MAX_INSPECTOR_NESTED_DEVICES);
+            markNestedDeviceBankInterested(padDevices);
+            inspectorPadDeviceBanks.add(padDevices);
+        }
+    }
+
+    /**
+     * Append an initialization error (with stack trace) to a temp file for diagnosis, and
+     * echo a one-line summary to the Bitwig controller console.
+     */
+    private void writeInitError(String what, Throwable t) {
+        try {
+            java.io.StringWriter sw = new java.io.StringWriter();
+            t.printStackTrace(new java.io.PrintWriter(sw));
+            String msg = "[" + java.time.Instant.now() + "] WigAI init error (" + what + "): "
+                + t + "\n" + sw + "\n";
+            java.nio.file.Files.writeString(
+                java.nio.file.Path.of(System.getProperty("java.io.tmpdir", "/tmp"), "wigai-error.log"),
+                msg,
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+            // diagnostics are best-effort
+        }
+        try {
+            logger.error("WigAI init error (" + what + "): " + t);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Mark interest in the device properties needed to summarise a nested device chain.
+     */
+    private void markNestedDeviceBankInterested(DeviceBank deviceBank) {
+        for (int i = 0; i < deviceBank.getSizeOfBank(); i++) {
+            Device d = deviceBank.getItemAt(i);
+            d.exists().markInterested();
+            d.name().markInterested();
+            d.deviceType().markInterested();
+            d.isEnabled().markInterested();
+            d.isPlugin().markInterested();
+            d.hasLayers().markInterested();
+            d.hasDrumPads().markInterested();
+            d.hasSlots().markInterested();
         }
     }
 
@@ -1157,6 +1271,164 @@ public class BitwigApiFacade {
             // slot names are best-effort
         }
         return names;
+    }
+
+    /**
+     * Read the nested device tree (layers and drum pads) of a device on any track.
+     *
+     * Point a dedicated, non-following inspector cursor at the target device, wait one
+     * update cycle for Bitwig to deliver the nested values, then read the layers and drum
+     * pads with the devices contained in each. The user's selection is not affected.
+     *
+     * @param trackIndex  0-based track index (optional if trackName is given)
+     * @param trackName   exact, case-sensitive track name (optional if trackIndex is given)
+     * @param deviceIndex 0-based index of the device in the track's top-level chain
+     * @return a map describing the device and its nested layers/drum pads
+     */
+    public Map<String, Object> getDeviceTree(Integer trackIndex, String trackName, int deviceIndex)
+            throws BitwigApiException {
+        final String operation = "get_device_tree";
+
+        if (inspectorDevice == null) {
+            throw new BitwigApiException(ErrorCode.BITWIG_API_ERROR, operation,
+                "Device tree inspector is unavailable (failed to initialize)");
+        }
+
+        // Resolve the target track index.
+        int resolvedIndex;
+        if (trackIndex != null) {
+            if (trackIndex < 0 || trackIndex >= trackBank.getSizeOfBank()) {
+                throw new BitwigApiException(ErrorCode.INVALID_RANGE, operation,
+                    "Track index " + trackIndex + " is out of range [0, " + (trackBank.getSizeOfBank() - 1) + "]");
+            }
+            if (!trackBank.getItemAt(trackIndex).exists().get()) {
+                throw new BitwigApiException(ErrorCode.TRACK_NOT_FOUND, operation,
+                    "Track at index " + trackIndex + " does not exist");
+            }
+            resolvedIndex = trackIndex;
+        } else if (trackName != null && !trackName.trim().isEmpty()) {
+            resolvedIndex = getTrackIndexByName(trackName);
+            if (resolvedIndex == -1) {
+                throw new BitwigApiException(ErrorCode.TRACK_NOT_FOUND, operation,
+                    "No track found with name '" + trackName + "'", Map.of("trackName", trackName));
+            }
+        } else {
+            throw new BitwigApiException(ErrorCode.INVALID_PARAMETER, operation,
+                "Either track_index or track_name must be provided");
+        }
+
+        DeviceBank deviceBank = trackDeviceBanks.get(resolvedIndex);
+        if (deviceIndex < 0 || deviceIndex >= deviceBank.getSizeOfBank()) {
+            throw new BitwigApiException(ErrorCode.INVALID_RANGE, operation,
+                "Device index " + deviceIndex + " is out of range [0, " + (deviceBank.getSizeOfBank() - 1) + "]");
+        }
+        Device target = deviceBank.getItemAt(deviceIndex);
+        if (!target.exists().get()) {
+            throw new BitwigApiException(ErrorCode.DEVICE_NOT_SELECTED, operation,
+                "No device at index " + deviceIndex + " on the requested track");
+        }
+        final Track targetTrack = trackBank.getItemAt(resolvedIndex);
+
+        // Move the inspector cursor on the control thread, wait one update cycle so the
+        // nested values propagate, then read. Marshal the result back via a future.
+        CompletableFuture<Map<String, Object>> future = new CompletableFuture<>();
+        host.scheduleTask(() -> {
+            try {
+                // Point the non-following inspector at the target track, then the device.
+                inspectorTrack.selectChannel(targetTrack);
+                inspectorDevice.selectDevice(target);
+                host.scheduleTask(() -> {
+                    try {
+                        future.complete(readInspectorTree(resolvedIndex, deviceIndex));
+                    } catch (Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+                }, Constants.INSPECTOR_SETTLE_MS);
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        }, 0);
+
+        try {
+            return future.get(3, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new BitwigApiException(ErrorCode.BITWIG_API_ERROR, operation,
+                "Failed to read device tree: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Read the inspector cursor's current device plus its nested layers and drum pads.
+     * Must run on the control thread (invoked from a scheduled task).
+     */
+    private Map<String, Object> readInspectorTree(int trackIndex, int deviceIndex) {
+        Map<String, Object> tree = new LinkedHashMap<>();
+        tree.put("track_index", trackIndex);
+        tree.put("device_index", deviceIndex);
+
+        Map<String, Object> device = new LinkedHashMap<>();
+        device.put("name", inspectorDevice.name().get());
+        device.put("type", mapDeviceType(inspectorDevice.deviceType().get()));
+        device.put("has_layers", inspectorDevice.hasLayers().get());
+        device.put("has_drum_pads", inspectorDevice.hasDrumPads().get());
+        device.put("has_slots", inspectorDevice.hasSlots().get());
+        device.put("slot_names", readSlotNames(inspectorDevice));
+        tree.put("device", device);
+
+        List<Map<String, Object>> layers = new ArrayList<>();
+        for (int i = 0; i < inspectorLayerBank.getSizeOfBank(); i++) {
+            DeviceLayer layer = inspectorLayerBank.getItemAt(i);
+            if (!layer.exists().get()) {
+                continue;
+            }
+            Map<String, Object> layerInfo = new LinkedHashMap<>();
+            layerInfo.put("index", i);
+            layerInfo.put("name", emptyToNull(layer.name().get()));
+            layerInfo.put("devices", readNestedDevices(inspectorLayerDeviceBanks.get(i)));
+            layers.add(layerInfo);
+        }
+        tree.put("layers", layers);
+
+        List<Map<String, Object>> drumPads = new ArrayList<>();
+        for (int i = 0; i < inspectorDrumPadBank.getSizeOfBank(); i++) {
+            DrumPad pad = inspectorDrumPadBank.getItemAt(i);
+            if (!pad.exists().get()) {
+                continue;
+            }
+            Map<String, Object> padInfo = new LinkedHashMap<>();
+            padInfo.put("index", i);
+            padInfo.put("name", emptyToNull(pad.name().get()));
+            padInfo.put("devices", readNestedDevices(inspectorPadDeviceBanks.get(i)));
+            drumPads.add(padInfo);
+        }
+        tree.put("drum_pads", drumPads);
+
+        return tree;
+    }
+
+    /**
+     * Summarise the existing devices in a nested device chain. Each entry reports its own
+     * nesting flags so a client can recurse into it with another get_device_tree call.
+     */
+    private List<Map<String, Object>> readNestedDevices(DeviceBank deviceBank) {
+        List<Map<String, Object>> devices = new ArrayList<>();
+        for (int i = 0; i < deviceBank.getSizeOfBank(); i++) {
+            Device d = deviceBank.getItemAt(i);
+            if (!d.exists().get()) {
+                continue;
+            }
+            Map<String, Object> info = new LinkedHashMap<>();
+            info.put("index", i);
+            info.put("name", d.name().get());
+            info.put("type", mapDeviceType(d.deviceType().get()));
+            info.put("bypassed", !d.isEnabled().get());
+            info.put("is_plugin", d.isPlugin().get());
+            info.put("has_layers", d.hasLayers().get());
+            info.put("has_drum_pads", d.hasDrumPads().get());
+            info.put("has_slots", d.hasSlots().get());
+            devices.add(info);
+        }
+        return devices;
     }
 
     /**

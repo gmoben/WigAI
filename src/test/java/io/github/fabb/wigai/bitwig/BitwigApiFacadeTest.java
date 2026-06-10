@@ -112,6 +112,28 @@ public class BitwigApiFacadeTest {
         lenient().when(mockHost.createTrackBank(anyInt(), anyInt(), anyInt(), anyBoolean())).thenReturn(mockFlatTrackBank);
         lenient().when(mockFlatTrackBank.itemCount()).thenReturn(mock(IntegerValue.class));
         lenient().when(mockFlatTrackBank.getSizeOfBank()).thenReturn(0);
+
+        // Device tree inspector mocks: non-following cursor + empty nested banks (size 0
+        // keeps the constructor's per-layer/per-pad interest loops a no-op here).
+        CursorTrack mockInspectorTrack = mock(CursorTrack.class);
+        PinnableCursorDevice mockInspectorDevice = mock(PinnableCursorDevice.class);
+        lenient().when(mockHost.createCursorTrack(anyString(), anyString(), anyInt(), anyInt(), anyBoolean()))
+            .thenReturn(mockInspectorTrack);
+        lenient().when(mockInspectorTrack.createCursorDevice(anyString(), anyString(), anyInt(), any()))
+            .thenReturn(mockInspectorDevice);
+        lenient().when(mockInspectorDevice.exists()).thenReturn(mock(BooleanValue.class));
+        lenient().when(mockInspectorDevice.name()).thenReturn(mock(StringValue.class));
+        lenient().when(mockInspectorDevice.deviceType()).thenReturn(mock(EnumValue.class));
+        lenient().when(mockInspectorDevice.hasLayers()).thenReturn(mock(BooleanValue.class));
+        lenient().when(mockInspectorDevice.hasDrumPads()).thenReturn(mock(BooleanValue.class));
+        lenient().when(mockInspectorDevice.hasSlots()).thenReturn(mock(BooleanValue.class));
+        lenient().when(mockInspectorDevice.slotNames()).thenReturn(mock(StringArrayValue.class));
+        DeviceLayerBank mockInspectorLayerBank = mock(DeviceLayerBank.class);
+        lenient().when(mockInspectorDevice.createLayerBank(anyInt())).thenReturn(mockInspectorLayerBank);
+        lenient().when(mockInspectorLayerBank.getSizeOfBank()).thenReturn(0);
+        DrumPadBank mockInspectorDrumPadBank = mock(DrumPadBank.class);
+        lenient().when(mockInspectorDevice.createDrumPadBank(anyInt())).thenReturn(mockInspectorDrumPadBank);
+        lenient().when(mockInspectorDrumPadBank.getSizeOfBank()).thenReturn(0);
         when(mockTrackBank.getSizeOfBank()).thenReturn(8); // Reduced from 128 to 8 for testing
         when(mockTrackBank.getItemAt(anyInt())).thenReturn(mockTrack);
         when(mockTrack.clipLauncherSlotBank()).thenReturn(mockClipLauncherSlotBank);

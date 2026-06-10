@@ -24,6 +24,7 @@ import io.github.fabb.wigai.mcp.tool.GetDeviceDetailsTool;
 import io.github.fabb.wigai.mcp.tool.ListScenesTool;
 import io.github.fabb.wigai.mcp.tool.GetClipsInSceneTool;
 import io.github.fabb.wigai.mcp.tool.GetProjectSnapshotTool;
+import io.github.fabb.wigai.mcp.tool.GetDeviceTreeTool;
 import io.modelcontextprotocol.spec.McpSchema;
 import com.bitwig.extension.controller.api.ControllerHost;
 import io.github.fabb.wigai.mcp.tool.SceneByNameTool;
@@ -154,7 +155,8 @@ public class McpServerManager {
                 GetTrackDetailsTool.specification(bitwigApiFacade, structuredLogger),
                 ListScenesTool.specification(bitwigApiFacade, structuredLogger),
                 GetClipsInSceneTool.getClipsInSceneSpecification(clipSceneController, structuredLogger),
-                GetProjectSnapshotTool.specification(bitwigApiFacade, structuredLogger)
+                GetProjectSnapshotTool.specification(bitwigApiFacade, structuredLogger),
+                GetDeviceTreeTool.specification(bitwigApiFacade, structuredLogger)
             )
             .build();
 
