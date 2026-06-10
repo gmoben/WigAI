@@ -44,8 +44,12 @@ public class ListProjectSamplesTool {
             .name("list_project_samples")
             .description("List the media files of the current project from disk: samples (WAV format, "
                 + "sample rate, bit depth, duration), multisamples (metadata and zone counts) and "
-                + "wavetables. Reads the project's media folders directly since the Bitwig API does not "
-                + "expose sample file information; see the project_dir parameter for saved projects.")
+                + "wavetables. Each WAV also includes a temporal analysis: a 64-point level envelope "
+                + "(envelope_db), a zero-crossing-rate trajectory (zcr_hz, a rough brightness proxy), "
+                + "a repeating-pattern period detected from the envelope (loop_period_seconds with "
+                + "loop_confidence), and an estimated decay time for one-shots (estimated_t60_seconds). "
+                + "Reads the project's media folders directly since the Bitwig API does not expose "
+                + "sample file information; see the project_dir parameter for saved projects.")
             .inputSchema(schema)
             .build();
 

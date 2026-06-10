@@ -93,4 +93,79 @@ public class ProjectMediaScannerTest {
         assertThrows(IOException.class,
             () -> ProjectMediaScanner.scan(tempDir.resolve("nope").toString()));
     }
+
+    /**
+     * Build a float32 mono WAV from the given samples.
+     */
+    private static byte[] floatWav(float[] samples, int sampleRate) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int dataBytes = samples.length * 4;
+        ByteBuffer fmt = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+        fmt.putShort((short) 3).putShort((short) 1).putInt(sampleRate)
+            .putInt(sampleRate * 4).putShort((short) 4).putShort((short) 32);
+        out.write("RIFF".getBytes());
+        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(4 + 8 + 16 + 8 + dataBytes).array());
+        out.write("WAVE".getBytes());
+        out.write("fmt ".getBytes());
+        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(16).array());
+        out.write(fmt.array());
+        out.write("data".getBytes());
+        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(dataBytes).array());
+        ByteBuffer data = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (float s : samples) {
+            data.putFloat(s);
+        }
+        out.write(data.array());
+        return out.toByteArray();
+    }
+
+    @Test
+    void describeWavEstimatesDecayOfOneShot() throws IOException {
+        // 440 Hz sine with an exponential decay of exactly T60 = 1 second.
+        int sr = 24000;
+        float[] x = new float[(int) (1.5 * sr)];
+        for (int i = 0; i < x.length; i++) {
+            double t = (double) i / sr;
+            x[i] = (float) (Math.sin(2 * Math.PI * 440 * t) * Math.pow(10, -3.0 * t));
+        }
+        Path wav = tempDir.resolve("decay.wav");
+        Files.write(wav, floatWav(x, sr));
+
+        Map<String, Object> info = ProjectMediaScanner.describeWav(wav);
+
+        assertNull(info.get("loop_period_seconds"));
+        Double t60 = (Double) info.get("estimated_t60_seconds");
+        assertNotNull(t60, "expected a decay estimate");
+        assertEquals(1.0, t60, 0.3);
+        // ZCR-based brightness proxy should sit near the sine frequency.
+        @SuppressWarnings("unchecked")
+        var zcr = (java.util.List<Integer>) info.get("zcr_hz");
+        assertEquals(440, zcr.get(0), 40);
+    }
+
+    @Test
+    void describeWavDetectsLoopPeriod() throws IOException {
+        // 0.1s noise bursts repeating every 1.0 second for 4 seconds.
+        int sr = 24000;
+        float[] x = new float[4 * sr];
+        java.util.Random rng = new java.util.Random(42);
+        for (int burst = 0; burst < 4; burst++) {
+            int start = burst * sr;
+            for (int i = 0; i < sr / 10; i++) {
+                x[start + i] = (rng.nextFloat() * 2 - 1) * 0.8f;
+            }
+        }
+        Path wav = tempDir.resolve("loop.wav");
+        Files.write(wav, floatWav(x, sr));
+
+        Map<String, Object> info = ProjectMediaScanner.describeWav(wav);
+
+        Double period = (Double) info.get("loop_period_seconds");
+        assertNotNull(period, "expected a loop period");
+        assertEquals(1.0, period, 0.15);
+        assertTrue((Double) info.get("loop_confidence") >= 0.5);
+        @SuppressWarnings("unchecked")
+        var env = (java.util.List<Double>) info.get("envelope_db");
+        assertEquals(64, env.size());
+    }
 }
