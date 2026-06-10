@@ -52,6 +52,8 @@ public class BitwigApiFacade {
         public static final int MAX_INSPECTOR_DEPTH = 8;
         public static final int MAX_INSPECTOR_NODES = 48;
         public static final long INSPECTOR_DEADLINE_MS = 25_000;
+        // Direct children observed per track for parent/child linkage in snapshots.
+        public static final int MAX_GROUP_CHILDREN = 16;
 
         private Constants() {} // Prevent instantiation
     }
@@ -74,6 +76,7 @@ public class BitwigApiFacade {
     private final Track rootTrackGroup;
     private final TrackBank flatTrackBank;
     private final List<Track> flatParentTracks;
+    private final List<TrackBank> flatChildTrackBanks;
 
     // Device tree inspector: a non-following cursor used to read nested device contents
     // (layers / drum pads) for any device on demand, without disturbing the user's selection.
@@ -86,6 +89,7 @@ public class BitwigApiFacade {
     private List<DeviceBank> inspectorPadDeviceBanks;
     private DeviceSlot inspectorSlot;
     private DeviceBank inspectorSlotDeviceBank;
+    private CursorRemoteControlsPage inspectorRemotes;
 
     /**
      * Creates a new BitwigApiFacade instance.
@@ -258,6 +262,7 @@ public class BitwigApiFacade {
         this.flatTrackBank = host.createTrackBank(Constants.MAX_TRACKS, 0, 0, true);
         flatTrackBank.itemCount().markInterested();
         this.flatParentTracks = new ArrayList<>();
+        this.flatChildTrackBanks = new ArrayList<>();
         for (int i = 0; i < flatTrackBank.getSizeOfBank(); i++) {
             Track ft = flatTrackBank.getItemAt(i);
             ft.exists().markInterested();
@@ -280,6 +285,20 @@ public class BitwigApiFacade {
             parent.exists().markInterested();
             parent.channelId().markInterested();
             flatParentTracks.add(parent);
+
+            // Direct children of this track (non-empty only for groups). This is the
+            // authoritative parent/child linkage: a group's own parent track reports the
+            // group itself, and collapsed groups hide their children from the flat bank.
+            TrackBank children = ft.createTrackBank(Constants.MAX_GROUP_CHILDREN, 0, 0, false);
+            for (int j = 0; j < children.getSizeOfBank(); j++) {
+                Track child = children.getItemAt(j);
+                child.exists().markInterested();
+                child.channelId().markInterested();
+                child.name().markInterested();
+                child.isGroup().markInterested();
+                child.trackType().markInterested();
+            }
+            flatChildTrackBanks.add(children);
         }
 
         // --- Device tree inspector: a dedicated, non-following cursor (shouldFollowSelection
@@ -298,6 +317,7 @@ public class BitwigApiFacade {
             inspectorPadDeviceBanks = null;
             inspectorSlot = null;
             inspectorSlotDeviceBank = null;
+            inspectorRemotes = null;
         }
     }
 
@@ -344,6 +364,19 @@ public class BitwigApiFacade {
         inspectorSlot = inspectorDevice.getCursorSlot();
         inspectorSlotDeviceBank = inspectorSlot.createDeviceBank(Constants.MAX_INSPECTOR_NESTED_DEVICES);
         markNestedDeviceBankInterested(inspectorSlotDeviceBank);
+
+        // Remote controls of whatever device the inspector points at, so parameters can
+        // be read for any device without selecting it in the user interface.
+        inspectorRemotes = inspectorDevice.createCursorRemoteControlsPage(Constants.DEVICE_PARAMETER_COUNT);
+        inspectorRemotes.pageNames().markInterested();
+        inspectorRemotes.selectedPageIndex().markInterested();
+        for (int i = 0; i < inspectorRemotes.getParameterCount(); i++) {
+            RemoteControl parameter = inspectorRemotes.getParameter(i);
+            parameter.exists().markInterested();
+            parameter.name().markInterested();
+            parameter.value().markInterested();
+            parameter.displayedValue().markInterested();
+        }
     }
 
     /**
@@ -1210,7 +1243,43 @@ public class BitwigApiFacade {
         snapshot.put("track_count", totalTracks);
         snapshot.put("bank_capacity", flatTrackBank.getSizeOfBank());
 
+        // Authoritative parent/child linkage from each track's child bank. The per-track
+        // parent track is unusable for groups (it reports the group itself), and collapsed
+        // groups hide their children from the flat bank entirely.
+        Map<String, String> childToParent = new LinkedHashMap<>();
+        Map<String, List<String>> childrenById = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> knownChildInfo = new LinkedHashMap<>();
+        for (int i = 0; i < flatTrackBank.getSizeOfBank(); i++) {
+            Track track = flatTrackBank.getItemAt(i);
+            if (!track.exists().get() || !track.isGroup().get()) {
+                continue;
+            }
+            String groupId = emptyToNull(track.channelId().get());
+            if (groupId == null) {
+                continue;
+            }
+            TrackBank children = flatChildTrackBanks.get(i);
+            for (int j = 0; j < children.getSizeOfBank(); j++) {
+                Track child = children.getItemAt(j);
+                if (!child.exists().get()) {
+                    continue;
+                }
+                String childId = emptyToNull(child.channelId().get());
+                if (childId == null || childId.equals(groupId)) {
+                    continue;
+                }
+                childToParent.put(childId, groupId);
+                childrenById.computeIfAbsent(groupId, k -> new ArrayList<>()).add(childId);
+                Map<String, Object> info = new LinkedHashMap<>();
+                info.put("name", child.name().get());
+                info.put("type", child.trackType().get().toLowerCase());
+                info.put("is_group", child.isGroup().get());
+                knownChildInfo.put(childId, info);
+            }
+        }
+
         List<Map<String, Object>> tracks = new ArrayList<>();
+        List<String> seenIds = new ArrayList<>();
         for (int i = 0; i < flatTrackBank.getSizeOfBank(); i++) {
             Track track = flatTrackBank.getItemAt(i);
             if (!track.exists().get()) {
@@ -1220,24 +1289,38 @@ public class BitwigApiFacade {
             Map<String, Object> t = new LinkedHashMap<>();
             String id = emptyToNull(track.channelId().get());
             t.put("id", id);
+            if (id != null) {
+                seenIds.add(id);
+            }
 
-            // Parent id; for top-level tracks this is the root group id.
-            String parentId = null;
-            try {
-                Track parent = flatParentTracks.get(i);
-                if (parent.exists().get()) {
-                    parentId = emptyToNull(parent.channelId().get());
+            // Parent id: prefer the child-bank linkage; fall back to the per-track parent
+            // track (valid for non-group tracks). For top-level tracks this is the root
+            // group id.
+            String parentId = id != null ? childToParent.get(id) : null;
+            if (parentId == null) {
+                try {
+                    Track parent = flatParentTracks.get(i);
+                    if (parent.exists().get()) {
+                        parentId = emptyToNull(parent.channelId().get());
+                    }
+                } catch (Exception ignored) {
+                    // parent linkage is best-effort
                 }
-            } catch (Exception ignored) {
-                // parent linkage is best-effort
             }
             // The master/root track reports the root group's id as its own channelId; drop the
             // self-referencing parent so clients can rebuild the tree without cycles.
             if (parentId != null && parentId.equals(id)) {
                 parentId = null;
             }
+            // Groups whose real parent is unknown sit directly under the project root.
+            if (parentId == null && id != null && !id.equals(rootId) && rootId != null) {
+                parentId = rootId;
+            }
             t.put("parent_id", parentId);
             t.put("is_top_level", parentId == null || parentId.equals(rootId));
+            if (id != null && childrenById.containsKey(id)) {
+                t.put("children_ids", childrenById.get(id));
+            }
 
             t.put("bank_index", i);
             t.put("position", track.position().get());
@@ -1254,6 +1337,27 @@ public class BitwigApiFacade {
             t.put("pan", track.pan().value().get());
             t.put("pan_str", safeDisplay(track.pan().displayedValue().get()));
 
+            tracks.add(t);
+        }
+
+        // Tracks known from child banks but absent from the flat bank live inside
+        // collapsed groups; report them with the limited info the child bank exposes.
+        for (Map.Entry<String, Map<String, Object>> entry : knownChildInfo.entrySet()) {
+            String id = entry.getKey();
+            if (seenIds.contains(id)) {
+                continue;
+            }
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("id", id);
+            t.put("parent_id", childToParent.get(id));
+            t.put("is_top_level", false);
+            t.put("name", entry.getValue().get("name"));
+            t.put("type", entry.getValue().get("type"));
+            t.put("is_group", entry.getValue().get("is_group"));
+            t.put("hidden_in_collapsed_group", true);
+            if (childrenById.containsKey(id)) {
+                t.put("children_ids", childrenById.get(id));
+            }
             tracks.add(t);
         }
         snapshot.put("tracks", tracks);
@@ -2329,8 +2433,9 @@ public class BitwigApiFacade {
         boolean isSelected = isDeviceSelectedComparison(resolvedTrackIndex, targetTrack.name().get(),
                                                        resolvedDeviceIndex, actualDeviceName);
 
-        // For non-selected devices, remote control access is limited
-        List<ParameterInfo> remoteControls = getDeviceRemoteControlsFromDevice(targetDevice);
+        // Read remote controls by pointing the non-following inspector at the device,
+        // so parameters are available without changing the user's selection.
+        List<ParameterInfo> remoteControls = readRemoteControlsViaInspector(targetTrack, targetDevice);
 
         return new io.github.fabb.wigai.features.DeviceController.DeviceDetailsResult(
             resolvedTrackIndex,
@@ -2356,16 +2461,51 @@ public class BitwigApiFacade {
     }
 
     /**
-     * Gets remote controls from a specific device (non-cursor).
-     *
-     * Note: The Bitwig Controller API does not easily expose remote controls
-     * for non-selected devices without temporarily selecting them, which would
-     * disrupt the user experience. Therefore, this method returns an empty list.
+     * Read the remote controls (current page) of any device by pointing the non-following
+     * inspector cursor at it, without changing the user's selection. Returns an empty list
+     * if the inspector is unavailable or the read times out.
      */
-    private List<ParameterInfo> getDeviceRemoteControlsFromDevice(Device device) {
-        // Limitation: Bitwig Controller API does not provide easy access to
-        // remote controls for non-selected devices
-        return new ArrayList<>();
+    private List<ParameterInfo> readRemoteControlsViaInspector(Track track, Device device) {
+        if (inspectorRemotes == null || inspectorTrack == null || inspectorDevice == null) {
+            return new ArrayList<>();
+        }
+
+        CompletableFuture<List<ParameterInfo>> future = new CompletableFuture<>();
+        host.scheduleTask(() -> {
+            try {
+                inspectorTrack.selectChannel(track);
+                inspectorDevice.selectDevice(device);
+                host.scheduleTask(() -> {
+                    try {
+                        List<ParameterInfo> parameters = new ArrayList<>();
+                        for (int i = 0; i < inspectorRemotes.getParameterCount(); i++) {
+                            RemoteControl parameter = inspectorRemotes.getParameter(i);
+                            if (!parameter.exists().get()) {
+                                continue;
+                            }
+                            String name = parameter.name().get();
+                            if (name != null && name.trim().isEmpty()) {
+                                name = null;
+                            }
+                            parameters.add(new ParameterInfo(
+                                i, name, parameter.value().get(), parameter.displayedValue().get()));
+                        }
+                        future.complete(parameters);
+                    } catch (Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+                }, Constants.INSPECTOR_SETTLE_MS);
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        }, 0);
+
+        try {
+            return future.get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            logger.warn("BitwigApiFacade: Remote control read via inspector failed: " + e.getMessage());
+            return new ArrayList<>();
+        }
     }
 
     /**
