@@ -12,9 +12,10 @@ import java.util.Map;
 import java.util.function.BiFunction;
 
 /**
- * MCP tool returning the nested device tree (layers and drum pads) of a device on any track.
- * Reads on demand via a non-following inspector cursor, so it never changes the user's
- * selection. Each contained device reports its own nesting flags, so deeper levels can be
+ * MCP tool returning the nested device tree (layers, drum pads and FX slots) of a device on
+ * any track. Reads on demand via a non-following inspector cursor, so it never changes the
+ * user's selection. Containers found inside are expanded recursively up to max_depth levels;
+ * beyond that, each contained device still reports its nesting flags so deeper levels can be
  * explored with further calls.
  */
 public class GetDeviceTreeTool {
@@ -46,6 +47,12 @@ public class GetDeviceTreeTool {
                   "type": "integer",
                   "minimum": 0,
                   "description": "0-based index of the device in the track's top-level device chain"
+                },
+                "max_depth": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 8,
+                  "description": "How many container levels to expand (default 1 = direct contents only). Each level adds cursor settle time, so prefer small values."
                 }
               },
               "required": ["device_index"],
@@ -54,10 +61,12 @@ public class GetDeviceTreeTool {
 
         var tool = McpSchema.Tool.builder()
             .name("get_device_tree")
-            .description("Get the nested device tree (layers and drum pads, each with the devices they contain) "
-                + "for a device on any track, identified by track_index (or track_name) and device_index. "
-                + "Reads without changing the current selection. Contained devices include has_layers/has_drum_pads/"
-                + "has_slots flags so deeper levels can be explored with further get_device_tree calls.")
+            .description("Get the nested device tree (layers, drum pads and FX slots, each with the devices they "
+                + "contain) for a device on any track, identified by track_index (or track_name) and device_index. "
+                + "Containers found inside are expanded recursively up to max_depth levels (default 1). Reads "
+                + "without changing the current selection. Contained devices include has_layers/has_drum_pads/"
+                + "has_slots flags so unexpanded levels can be explored with further calls. The response reports "
+                + "nodes_visited and truncated:true if the node or time budget cut the traversal short.")
             .inputSchema(schema)
             .build();
 
@@ -67,7 +76,7 @@ public class GetDeviceTreeTool {
                 req.arguments(),
                 logger,
                 GetDeviceTreeTool::validateParameters,
-                (params) -> bitwigApiFacade.getDeviceTree(params.trackIndex(), params.trackName(), params.deviceIndex())
+                (params) -> bitwigApiFacade.getDeviceTree(params.trackIndex(), params.trackName(), params.deviceIndex(), params.maxDepth())
             );
 
         return McpServerFeatures.SyncToolSpecification.builder()
@@ -115,8 +124,20 @@ public class GetDeviceTreeTool {
             throw new IllegalArgumentException("Parameter 'device_index' must be >= 0");
         }
 
-        return new ValidatedParams(trackIndex, trackName, deviceIndex);
+        Integer maxDepth = null;
+        if (arguments.containsKey("max_depth") && arguments.get("max_depth") != null) {
+            Object v = arguments.get("max_depth");
+            if (!(v instanceof Number)) {
+                throw new IllegalArgumentException("Parameter 'max_depth' must be an integer");
+            }
+            maxDepth = ((Number) v).intValue();
+            if (maxDepth < 1 || maxDepth > 8) {
+                throw new IllegalArgumentException("Parameter 'max_depth' must be in range [1, 8]");
+            }
+        }
+
+        return new ValidatedParams(trackIndex, trackName, deviceIndex, maxDepth);
     }
 
-    private record ValidatedParams(Integer trackIndex, String trackName, int deviceIndex) {}
+    private record ValidatedParams(Integer trackIndex, String trackName, int deviceIndex, Integer maxDepth) {}
 }

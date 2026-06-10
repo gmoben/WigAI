@@ -134,6 +134,12 @@ public class BitwigApiFacadeTest {
         DrumPadBank mockInspectorDrumPadBank = mock(DrumPadBank.class);
         lenient().when(mockInspectorDevice.createDrumPadBank(anyInt())).thenReturn(mockInspectorDrumPadBank);
         lenient().when(mockInspectorDrumPadBank.getSizeOfBank()).thenReturn(0);
+        lenient().when(mockInspectorDrumPadBank.scrollPosition()).thenReturn(mock(SettableIntegerValue.class));
+        DeviceSlot mockInspectorSlot = mock(DeviceSlot.class);
+        lenient().when(mockInspectorDevice.getCursorSlot()).thenReturn(mockInspectorSlot);
+        DeviceBank mockInspectorSlotDeviceBank = mock(DeviceBank.class);
+        lenient().when(mockInspectorSlot.createDeviceBank(anyInt())).thenReturn(mockInspectorSlotDeviceBank);
+        lenient().when(mockInspectorSlotDeviceBank.getSizeOfBank()).thenReturn(0);
         when(mockTrackBank.getSizeOfBank()).thenReturn(8); // Reduced from 128 to 8 for testing
         when(mockTrackBank.getItemAt(anyInt())).thenReturn(mockTrack);
         when(mockTrack.clipLauncherSlotBank()).thenReturn(mockClipLauncherSlotBank);

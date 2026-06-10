@@ -9,6 +9,7 @@ import io.github.fabb.wigai.common.error.ErrorCode;
 import io.github.fabb.wigai.common.error.WigAIErrorHandler;
 import io.github.fabb.wigai.common.validation.ParameterValidator;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,12 +41,17 @@ public class BitwigApiFacade {
         public static final int DEVICE_PARAMETER_COUNT = 8;
         public static final int PROJECT_PARAMETER_COUNT = 8;
 
-        // Device tree inspector bounds (nested layers / drum pads read on demand).
+        // Device tree inspector bounds (nested layers / drum pads / FX slots read on demand).
         public static final int MAX_INSPECTOR_LAYERS = 8;
         public static final int MAX_INSPECTOR_PADS = 16;
         public static final int MAX_INSPECTOR_NESTED_DEVICES = 16;
         // Time to let Bitwig deliver values after moving the inspector cursor.
         public static final long INSPECTOR_SETTLE_MS = 300;
+        // Recursion bounds for a single get_device_tree call.
+        public static final int DEFAULT_INSPECTOR_DEPTH = 1;
+        public static final int MAX_INSPECTOR_DEPTH = 8;
+        public static final int MAX_INSPECTOR_NODES = 48;
+        public static final long INSPECTOR_DEADLINE_MS = 25_000;
 
         private Constants() {} // Prevent instantiation
     }
@@ -78,6 +84,8 @@ public class BitwigApiFacade {
     private DrumPadBank inspectorDrumPadBank;
     private List<DeviceBank> inspectorLayerDeviceBanks;
     private List<DeviceBank> inspectorPadDeviceBanks;
+    private DeviceSlot inspectorSlot;
+    private DeviceBank inspectorSlotDeviceBank;
 
     /**
      * Creates a new BitwigApiFacade instance.
@@ -288,6 +296,8 @@ public class BitwigApiFacade {
             inspectorDrumPadBank = null;
             inspectorLayerDeviceBanks = null;
             inspectorPadDeviceBanks = null;
+            inspectorSlot = null;
+            inspectorSlotDeviceBank = null;
         }
     }
 
@@ -318,6 +328,7 @@ public class BitwigApiFacade {
         }
 
         inspectorDrumPadBank = inspectorDevice.createDrumPadBank(Constants.MAX_INSPECTOR_PADS);
+        inspectorDrumPadBank.scrollPosition().markInterested();
         inspectorPadDeviceBanks = new ArrayList<>();
         for (int i = 0; i < inspectorDrumPadBank.getSizeOfBank(); i++) {
             DrumPad pad = inspectorDrumPadBank.getItemAt(i);
@@ -327,6 +338,12 @@ public class BitwigApiFacade {
             markNestedDeviceBankInterested(padDevices);
             inspectorPadDeviceBanks.add(padDevices);
         }
+
+        // FX slot contents: the cursor device's slot cursor is a device chain that can be
+        // pointed at any named slot of the current device, exposing that slot's devices.
+        inspectorSlot = inspectorDevice.getCursorSlot();
+        inspectorSlotDeviceBank = inspectorSlot.createDeviceBank(Constants.MAX_INSPECTOR_NESTED_DEVICES);
+        markNestedDeviceBankInterested(inspectorSlotDeviceBank);
     }
 
     /**
@@ -1274,19 +1291,26 @@ public class BitwigApiFacade {
     }
 
     /**
-     * Read the nested device tree (layers and drum pads) of a device on any track.
+     * Read the nested device tree (layers, drum pads and FX slots) of a device on any track.
      *
-     * Point a dedicated, non-following inspector cursor at the target device, wait one
-     * update cycle for Bitwig to deliver the nested values, then read the layers and drum
-     * pads with the devices contained in each. The user's selection is not affected.
+     * Point a dedicated, non-following inspector cursor at the target device and read the
+     * devices contained in each of its layers, drum pads and FX slot chains. Containers
+     * found inside are visited in turn (breadth-first, by re-navigating the inspector
+     * along the container path) until maxDepth container levels have been expanded. The
+     * user's selection is not affected.
+     *
+     * Each visited level costs at least one cursor settle delay, so deep trees take longer
+     * to read; traversal stops early (reported via "truncated": true) if the node or time
+     * budget is exhausted.
      *
      * @param trackIndex  0-based track index (optional if trackName is given)
      * @param trackName   exact, case-sensitive track name (optional if trackIndex is given)
      * @param deviceIndex 0-based index of the device in the track's top-level chain
-     * @return a map describing the device and its nested layers/drum pads
+     * @param maxDepth    container levels to expand (1 = direct contents only); null for default
+     * @return a map describing the device and its nested layers/drum pads/slots
      */
-    public Map<String, Object> getDeviceTree(Integer trackIndex, String trackName, int deviceIndex)
-            throws BitwigApiException {
+    public Map<String, Object> getDeviceTree(Integer trackIndex, String trackName, int deviceIndex,
+            Integer maxDepth) throws BitwigApiException {
         final String operation = "get_device_tree";
 
         if (inspectorDevice == null) {
@@ -1329,17 +1353,93 @@ public class BitwigApiFacade {
         }
         final Track targetTrack = trackBank.getItemAt(resolvedIndex);
 
-        // Move the inspector cursor on the control thread, wait one update cycle so the
-        // nested values propagate, then read. Marshal the result back via a future.
-        CompletableFuture<Map<String, Object>> future = new CompletableFuture<>();
-        host.scheduleTask(() -> {
+        int depth = maxDepth != null ? maxDepth : Constants.DEFAULT_INSPECTOR_DEPTH;
+        if (depth < 1 || depth > Constants.MAX_INSPECTOR_DEPTH) {
+            throw new BitwigApiException(ErrorCode.INVALID_RANGE, operation,
+                "max_depth must be in range [1, " + Constants.MAX_INSPECTOR_DEPTH + "]");
+        }
+
+        // Traverse on the control thread via scheduled tasks; marshal the result back
+        // through a future. The traversal enforces its own node and time budget.
+        DeviceTreeWalk walk = new DeviceTreeWalk(targetTrack, target, resolvedIndex, deviceIndex, depth);
+        host.scheduleTask(walk::start, 0);
+
+        try {
+            return walk.future.get(Constants.INSPECTOR_DEADLINE_MS + 5_000, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            throw new BitwigApiException(ErrorCode.BITWIG_API_ERROR, operation,
+                "Failed to read device tree: " + e.getMessage());
+        }
+    }
+
+    // Path step kinds for re-navigating the inspector cursor into nested device chains.
+    private static final int STEP_LAYER = 0;
+    private static final int STEP_PAD = 1;
+    private static final int STEP_SLOT = 2;
+
+    /**
+     * One hop of an inspector path: enter the given container of the current device
+     * (layer index, drum pad key, or FX slot name), then advance to the chain device
+     * at {@code deviceIndex}.
+     */
+    private record InspectorStep(int kind, int index, String name, int deviceIndex) {}
+
+    /**
+     * Breadth-first traversal of a device's nested containers using the single inspector
+     * cursor, so shallow levels complete before deeper ones if the budget runs out. All
+     * work runs on the control thread in scheduled tasks; each visited node costs one
+     * cursor settle delay plus one per FX slot read.
+     */
+    private final class DeviceTreeWalk {
+        final CompletableFuture<Map<String, Object>> future = new CompletableFuture<>();
+
+        private final Track track;
+        private final Device rootDevice;
+        private final int maxDepth;
+        private final long deadline;
+        private final Map<String, Object> result;
+        private final Map<String, Object> rootInfo;
+        private final ArrayDeque<PendingNode> queue = new ArrayDeque<>();
+        private int nodesVisited = 0;
+        private boolean truncated = false;
+
+        /** A container device awaiting a visit, addressed by its path from the root device. */
+        private record PendingNode(List<InspectorStep> path, int depth, Map<String, Object> info) {}
+
+        DeviceTreeWalk(Track track, Device rootDevice, int trackIndex, int deviceIndex, int maxDepth) {
+            this.track = track;
+            this.rootDevice = rootDevice;
+            this.maxDepth = maxDepth;
+            this.deadline = System.currentTimeMillis() + Constants.INSPECTOR_DEADLINE_MS;
+            this.rootInfo = new LinkedHashMap<>();
+            this.result = new LinkedHashMap<>();
+            result.put("track_index", trackIndex);
+            result.put("device_index", deviceIndex);
+            result.put("max_depth", maxDepth);
+            result.put("device", rootInfo);
+        }
+
+        void start() {
+            queue.add(new PendingNode(List.of(), 1, rootInfo));
+            visitNext();
+        }
+
+        private void visitNext() {
+            if (queue.isEmpty()) {
+                complete();
+                return;
+            }
+            if (nodesVisited >= Constants.MAX_INSPECTOR_NODES || System.currentTimeMillis() > deadline) {
+                truncated = true;
+                complete();
+                return;
+            }
+            PendingNode node = queue.poll();
             try {
-                // Point the non-following inspector at the target track, then the device.
-                inspectorTrack.selectChannel(targetTrack);
-                inspectorDevice.selectDevice(target);
+                navigateTo(node.path());
                 host.scheduleTask(() -> {
                     try {
-                        future.complete(readInspectorTree(resolvedIndex, deviceIndex));
+                        readNode(node);
                     } catch (Throwable t) {
                         future.completeExceptionally(t);
                     }
@@ -1347,63 +1447,168 @@ public class BitwigApiFacade {
             } catch (Throwable t) {
                 future.completeExceptionally(t);
             }
-        }, 0);
-
-        try {
-            return future.get(3, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            throw new BitwigApiException(ErrorCode.BITWIG_API_ERROR, operation,
-                "Failed to read device tree: " + e.getMessage());
         }
-    }
 
-    /**
-     * Read the inspector cursor's current device plus its nested layers and drum pads.
-     * Must run on the control thread (invoked from a scheduled task).
-     */
-    private Map<String, Object> readInspectorTree(int trackIndex, int deviceIndex) {
-        Map<String, Object> tree = new LinkedHashMap<>();
-        tree.put("track_index", trackIndex);
-        tree.put("device_index", deviceIndex);
-
-        Map<String, Object> device = new LinkedHashMap<>();
-        device.put("name", inspectorDevice.name().get());
-        device.put("type", mapDeviceType(inspectorDevice.deviceType().get()));
-        device.put("has_layers", inspectorDevice.hasLayers().get());
-        device.put("has_drum_pads", inspectorDevice.hasDrumPads().get());
-        device.put("has_slots", inspectorDevice.hasSlots().get());
-        device.put("slot_names", readSlotNames(inspectorDevice));
-        tree.put("device", device);
-
-        List<Map<String, Object>> layers = new ArrayList<>();
-        for (int i = 0; i < inspectorLayerBank.getSizeOfBank(); i++) {
-            DeviceLayer layer = inspectorLayerBank.getItemAt(i);
-            if (!layer.exists().get()) {
-                continue;
+        /**
+         * Re-position the inspector cursor from the root device along the given path.
+         * The host executes these commands in order, so they can be issued back to back;
+         * only reading values requires a settle delay afterwards.
+         */
+        private void navigateTo(List<InspectorStep> path) {
+            inspectorTrack.selectChannel(track);
+            inspectorDevice.selectDevice(rootDevice);
+            for (InspectorStep step : path) {
+                switch (step.kind()) {
+                    case STEP_LAYER -> inspectorDevice.selectFirstInLayer(step.index());
+                    case STEP_PAD -> inspectorDevice.selectFirstInKeyPad(step.index());
+                    case STEP_SLOT -> inspectorDevice.selectFirstInSlot(step.name());
+                    default -> throw new IllegalStateException("Unknown step kind: " + step.kind());
+                }
+                for (int i = 0; i < step.deviceIndex(); i++) {
+                    inspectorDevice.selectNext();
+                }
             }
-            Map<String, Object> layerInfo = new LinkedHashMap<>();
-            layerInfo.put("index", i);
-            layerInfo.put("name", emptyToNull(layer.name().get()));
-            layerInfo.put("devices", readNestedDevices(inspectorLayerDeviceBanks.get(i)));
-            layers.add(layerInfo);
         }
-        tree.put("layers", layers);
 
-        List<Map<String, Object>> drumPads = new ArrayList<>();
-        for (int i = 0; i < inspectorDrumPadBank.getSizeOfBank(); i++) {
-            DrumPad pad = inspectorDrumPadBank.getItemAt(i);
-            if (!pad.exists().get()) {
-                continue;
+        /**
+         * Read the device the inspector currently points at: identity, flags, layer and
+         * drum pad contents. FX slot contents follow asynchronously (one cursor-slot hop
+         * per slot), after which the node is finished.
+         */
+        private void readNode(PendingNode node) {
+            nodesVisited++;
+            Map<String, Object> info = node.info();
+
+            // Sanity-check the navigation: a nested node already carries the name observed
+            // in its parent's chain. If the cursor reports a different device, the hop did
+            // not land; report it instead of attaching the wrong subtree.
+            String cursorName = inspectorDevice.name().get();
+            String expectedName = (String) info.get("name");
+            if (expectedName != null && !expectedName.equals(cursorName)) {
+                info.put("expand_error", "Inspector could not navigate into this device");
+                visitNext();
+                return;
             }
-            Map<String, Object> padInfo = new LinkedHashMap<>();
-            padInfo.put("index", i);
-            padInfo.put("name", emptyToNull(pad.name().get()));
-            padInfo.put("devices", readNestedDevices(inspectorPadDeviceBanks.get(i)));
-            drumPads.add(padInfo);
-        }
-        tree.put("drum_pads", drumPads);
 
-        return tree;
+            info.put("name", cursorName);
+            info.put("type", mapDeviceType(inspectorDevice.deviceType().get()));
+            boolean hasDrumPads = inspectorDevice.hasDrumPads().get();
+            info.put("has_layers", inspectorDevice.hasLayers().get());
+            info.put("has_drum_pads", hasDrumPads);
+            info.put("has_slots", inspectorDevice.hasSlots().get());
+
+            // A drum machine exposes its pads through the layer bank as well; report the
+            // pad view only, so each chain appears (and is expanded) exactly once.
+            List<Map<String, Object>> layers = new ArrayList<>();
+            if (!hasDrumPads) {
+                for (int i = 0; i < inspectorLayerBank.getSizeOfBank(); i++) {
+                    DeviceLayer layer = inspectorLayerBank.getItemAt(i);
+                    if (!layer.exists().get()) {
+                        continue;
+                    }
+                    Map<String, Object> layerInfo = new LinkedHashMap<>();
+                    layerInfo.put("index", i);
+                    layerInfo.put("name", emptyToNull(layer.name().get()));
+                    layerInfo.put("devices", readNestedDevices(inspectorLayerDeviceBanks.get(i)));
+                    layers.add(layerInfo);
+                }
+            }
+            info.put("layers", layers);
+
+            List<Map<String, Object>> drumPads = new ArrayList<>();
+            int padScrollPosition = inspectorDrumPadBank.scrollPosition().get();
+            for (int i = 0; i < inspectorDrumPadBank.getSizeOfBank(); i++) {
+                DrumPad pad = inspectorDrumPadBank.getItemAt(i);
+                if (!pad.exists().get()) {
+                    continue;
+                }
+                Map<String, Object> padInfo = new LinkedHashMap<>();
+                padInfo.put("index", i);
+                padInfo.put("key", padScrollPosition + i);
+                padInfo.put("name", emptyToNull(pad.name().get()));
+                padInfo.put("devices", readNestedDevices(inspectorPadDeviceBanks.get(i)));
+                drumPads.add(padInfo);
+            }
+            info.put("drum_pads", drumPads);
+
+            info.put("slots", new ArrayList<Map<String, Object>>());
+            readSlotContents(node, readSlotNames(inspectorDevice), 0);
+        }
+
+        /**
+         * Read the device chain behind each named FX slot of the current device by pointing
+         * the inspector's slot cursor at one slot at a time, with a settle delay per hop.
+         */
+        @SuppressWarnings("unchecked")
+        private void readSlotContents(PendingNode node, List<String> slotNames, int slotPos) {
+            if (slotPos >= slotNames.size() || !(inspectorSlot instanceof CursorDeviceSlot slotCursor)) {
+                finishNode(node);
+                return;
+            }
+            String slotName = slotNames.get(slotPos);
+            try {
+                slotCursor.selectSlot(slotName);
+                host.scheduleTask(() -> {
+                    try {
+                        Map<String, Object> slotInfo = new LinkedHashMap<>();
+                        slotInfo.put("name", slotName);
+                        slotInfo.put("devices", readNestedDevices(inspectorSlotDeviceBank));
+                        ((List<Map<String, Object>>) node.info().get("slots")).add(slotInfo);
+                        readSlotContents(node, slotNames, slotPos + 1);
+                    } catch (Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+                }, Constants.INSPECTOR_SETTLE_MS);
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        }
+
+        /**
+         * Queue any container devices found inside the just-read node for their own visit
+         * (unless the depth budget is spent), then move on to the next pending node.
+         */
+        @SuppressWarnings("unchecked")
+        private void finishNode(PendingNode node) {
+            if (node.depth() < maxDepth) {
+                Map<String, Object> info = node.info();
+                for (Map<String, Object> layer : (List<Map<String, Object>>) info.get("layers")) {
+                    enqueueContainers(node, layer, STEP_LAYER, (Integer) layer.get("index"), null);
+                }
+                for (Map<String, Object> pad : (List<Map<String, Object>>) info.get("drum_pads")) {
+                    enqueueContainers(node, pad, STEP_PAD, (Integer) pad.get("key"), null);
+                }
+                for (Map<String, Object> slot : (List<Map<String, Object>>) info.get("slots")) {
+                    enqueueContainers(node, slot, STEP_SLOT, 0, (String) slot.get("name"));
+                }
+            }
+            visitNext();
+        }
+
+        /**
+         * Queue the container devices of one chain (a layer, drum pad or slot entry).
+         */
+        @SuppressWarnings("unchecked")
+        private void enqueueContainers(PendingNode parent, Map<String, Object> chain,
+                int stepKind, int stepIndex, String stepName) {
+            for (Map<String, Object> device : (List<Map<String, Object>>) chain.get("devices")) {
+                boolean isContainer = Boolean.TRUE.equals(device.get("has_layers"))
+                    || Boolean.TRUE.equals(device.get("has_drum_pads"))
+                    || Boolean.TRUE.equals(device.get("has_slots"));
+                if (!isContainer) {
+                    continue;
+                }
+                List<InspectorStep> path = new ArrayList<>(parent.path());
+                path.add(new InspectorStep(stepKind, stepIndex, stepName, (Integer) device.get("index")));
+                queue.addLast(new PendingNode(path, parent.depth() + 1, device));
+            }
+        }
+
+        private void complete() {
+            result.put("nodes_visited", nodesVisited);
+            result.put("truncated", truncated);
+            future.complete(result);
+        }
     }
 
     /**
